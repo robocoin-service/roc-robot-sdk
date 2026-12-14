@@ -31,10 +31,15 @@ case "$MODE" in
     exec python3 "$SDK_ROOT/sdk-checks.py" status "$SDK_HOME" "$SDK_VERSION"
     ;;
   check-adapter) exec python3 "$SDK_ROOT/sdk-checks.py" check-adapter "${2:-.}" ;;
-  bind|install) SDK_BINDING_TOKEN="${2:-}"; SERVER_URL="${3:-$DEFAULT_SERVER_URL}"; TPM_HANDLE="${4:-0x81010010}"; ROBOT_ID="" ;;
+  bind|install)
+    SDK_BINDING_TOKEN="${2:-}"
+    if [ "$SDK_BINDING_TOKEN" = "-" ]; then
+      IFS= read -r SDK_BINDING_TOKEN || { echo "Missing binding token on stdin." >&2; exit 1; }
+    fi
+    SERVER_URL="${3:-$DEFAULT_SERVER_URL}"; TPM_HANDLE="${4:-0x81010010}"; ROBOT_ID="" ;;
   service|agent) ROBOT_ID="${2:-}"; SERVER_URL="${3:-$DEFAULT_SERVER_URL}"; TPM_HANDLE="${4:-0x81010010}"; SDK_BINDING_TOKEN="" ;;
   stage) SERVER_URL="${2:-$DEFAULT_SERVER_URL}"; VERIFICATION_ID="${3:-}"; ORDER_ID="${4:-}"; TASK_ID="${5:-}"; ROBOT_ID="${6:-}"; STAGE="${7:-}"; NONCE="${8:-}"; CHALLENGE_PAYLOAD="${9:-}"; TPM_HANDLE="${10:-0x81010010}"; SDK_BINDING_TOKEN="" ;;
-  -h|--help|"") echo "Usage: bash $0 bind <sdkBindingToken> [serverUrl] | agent <robotId> [serverUrl] | doctor [--json] | check-adapter <directory> | --version"; exit 0 ;;
+  -h|--help|"") echo "Usage: bash $0 bind <sdkBindingToken|-> [serverUrl] | agent <robotId> [serverUrl] | doctor [--json] | check-adapter <directory> | --version"; exit 0 ;;
   *) echo "Unknown SDK command. Run with --help for usage." >&2; exit 1 ;;
 esac
 
@@ -244,6 +249,10 @@ log "Identity mode: $IDENTITY_MODE"; log "Public key fingerprint: $PUBLIC_KEY_FI
 resp="$(post "$SCRATCH_DIR/device-report.json" "${SERVER_URL%/}/user/robotSdkReport")"
 if ! robot="$(printf '%s' "$resp" | python3 "$SDK_ROOT/sdk-checks.py" bind)"; then
   log "DeRAS did not return a verified binding. Check the robot record and the token expiry before retrying."
+  exit 1
+fi
+if [[ -n "${ROC_EXPECTED_ROBOT_ID:-}" && "$robot" != "$ROC_EXPECTED_ROBOT_ID" ]]; then
+  log "Unexpected robot ID in binding response. Check the binding in DeRAS before proceeding."
   exit 1
 fi
 printf '%s\n' "$robot" > "$SDK_HOME/robot-id"

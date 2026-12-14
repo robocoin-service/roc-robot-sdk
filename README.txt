@@ -3,6 +3,13 @@ https://deras.robocoin.io/
 
 SDK Quick Start: https://robocoin.io/join-robo.html
 
+MCP developer preview (optional): read MCP.md before enabling.
+Local stdio: uv run --script /absolute/path/to/roc-robot-sdk/robo_mcp.py
+Guide account creation, request robot registration or SDK binding, and inspect
+local heartbeat status. Every write requires independent operator review.
+Go2 requests are limited to STAND_UP and STOP, not autonomous control.
+Offline validation only. A bridge acknowledgement does not verify physical motion.
+
 1. Create a developer account and register the real robot in DeRAS.
 2. Copy the robot-specific install command from the robot's SDK panel and run it privately on the authorized Linux controller.
 3. Refresh the robot record. If DeRAS asks you to confirm the device, review and confirm it.
