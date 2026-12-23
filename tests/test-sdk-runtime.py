@@ -1,6 +1,7 @@
 import base64
 import json
 import os
+import runpy
 import subprocess
 import tempfile
 import threading
@@ -8,6 +9,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,13 +30,57 @@ class RuntimeTests(unittest.TestCase):
             command_path = bin_dir / name
             command_path.write_text(f"#!/bin/sh\n{command}\n")
             command_path.chmod(0o700)
-        self.env = dict(os.environ, ROC_SDK_HOME=str(self.home),
+        self.env = dict(os.environ, HOME=str(self.root), ROC_SDK_HOME=str(self.home),
+                        ROC_EXPECTED_ROBOT_ID="", NO_PROXY="127.0.0.1", no_proxy="127.0.0.1",
                         ROC_ALLOW_SOFTWARE_IDENTITY="1", ROC_AGENT_INTERVAL_SECONDS="1",
                         PATH=f"{bin_dir}:{os.environ['PATH']}")
 
     def run_sdk(self, *args, check=True):
         return subprocess.run(["bash", str(SDK), *args], env=self.env,
                               capture_output=True, text=True, timeout=15, check=check)
+
+    def test_default_identity_reaches_tpm_probe(self):
+        # Stub the entire toolchain, including commands that write persistent keys.
+        for command in ("getcap", "createprimary", "create", "load", "readpublic", "sign", "evictcontrol"):
+            stub = self.root / "bin" / ("tpm2_" + command)
+            code = 0 if command == "getcap" else 1
+            stub.write_text(f'#!/bin/sh\nbasename "$0" >> "$HOME/probes"\nexit {code}\n')
+            stub.chmod(0o700)
+        self.env.pop("ROC_ALLOW_SOFTWARE_IDENTITY")
+        result = self.run_sdk("bind", TOKEN, "http://127.0.0.1:1", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.root / "probes").read_text().splitlines(),
+                         ["tpm2_getcap", "tpm2_readpublic", "tpm2_createprimary"])
+        self.assertFalse((self.home / "robot-id").exists())
+        self.assertFalse(list((self.home / "tpm").glob("*.pem")))
+
+    def test_report_encoding_preserves_values_and_rejects_bad_types(self):
+        encode = runpy.run_path(str(ROOT / "sdk-checks.py"))["encode_report"]
+        text = '  "demo"\r\n\\demo\t\u2603\n'
+        fields = ["raw", text, "empty", "", "id:int", "42", "owner:null", "", "flag:bool", "false"]
+        encoded = encode(("\0".join(fields) + "\0").encode())
+        self.assertEqual(json.loads(encoded), dict(raw=text, empty="", id=42, owner=None, flag=False))
+        for bad in (b"id:int\x00-1\x00", b"flag:bool\x001\x00", b"x\0value", b"x\0", b"x\0a\0x\0b\0"):
+            with self.assertRaises(ValueError):
+                encode(bad)
+
+    def test_mock_patrol_never_invokes_hardware(self):
+        with patch("sys.argv", ["go2_bridge.py", "--mock"]):
+            bridge = runpy.run_path(str(ROOT / "adapters/go2/go2_bridge.py"))
+        executor = bridge["executor"]
+        with patch.object(executor, "_run_patrol_helper") as patrol, patch("subprocess.Popen") as popen:
+            self.assertEqual(executor.execute_action("PATROL_INSPECTION")["code"], 200)
+            try:
+                self.assertTrue(executor.status()["motion_active"])
+                self.assertEqual(executor.execute_action("PATROL_INSPECTION")["code"], 409)
+            finally:
+                executor.execute_action("STOP")
+            deadline = time.monotonic() + 1
+            while executor.status()["motion_active"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(executor.status()["motion_active"])
+            patrol.assert_not_called()
+            popen.assert_not_called()
 
     def test_manifest(self):
         self.assertIn("go2", self.run_sdk("check-adapter", str(ROOT / "adapters/go2")).stdout)
@@ -47,6 +93,7 @@ class RuntimeTests(unittest.TestCase):
         runtime = self
         seen = threading.Event()
         test_errors = []
+        targets = []
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -78,6 +125,13 @@ class RuntimeTests(unittest.TestCase):
                     if self.path == "/user/robotSdkReport":
                         runtime.assertEqual(data["sdkBindingToken"], TOKEN)
                         self.verify(data, data["publicKeyPem"])
+                        runtime.assertIsNone(data["ownerUserId"])
+                        runtime.assertIs(type(data["cpuLogicalProcessors"]), int)
+                        runtime.assertIs(type(data["go2SdkDetected"]), bool)
+                        targets.append(data["signaturePayload"].split(";", 1)[0])
+                        if targets[-1] not in ("robotId=", "robotId=7"):
+                            self.respond({"code": 0})
+                            return
                         self.server.public_key = data["publicKeyPem"]
                         self.respond({"code": 200, "data": {
                             "robotId": 7, "bindingStatus": "BOUND", "signatureVerified": True}})
@@ -101,8 +155,18 @@ class RuntimeTests(unittest.TestCase):
                 self.assertFalse(self.home.exists())
                 self.assertEqual(json.loads(self.run_sdk("doctor", "--json").stdout)["binding"], "not_bound")
                 self.assertFalse(self.home.exists())
+                self.env["ROC_EXPECTED_ROBOT_ID"] = "7;extra"
+                self.assertNotEqual(self.run_sdk("bind", TOKEN, url, check=False).returncode, 0)
+                self.assertEqual(targets, [])
+                self.env["ROC_EXPECTED_ROBOT_ID"] = "8"
+                self.assertNotEqual(self.run_sdk("bind", TOKEN, url, check=False).returncode, 0)
+                self.assertFalse((self.home / "robot-id").exists())
+                self.env["ROC_EXPECTED_ROBOT_ID"] = "7"
                 bind = self.run_sdk("bind", TOKEN, url)
                 self.assertNotIn(TOKEN, bind.stdout)
+                self.env.pop("ROC_EXPECTED_ROBOT_ID")
+                self.run_sdk("bind", TOKEN, url)
+                self.assertEqual(targets, ["robotId=8", "robotId=7", "robotId="])
                 self.assertFalse((self.home / "output" / "device-report.json").exists())
                 self.assertEqual(list((self.home / "tpm").glob("session.*")), [])
                 self.assertEqual(json.loads(self.run_sdk("doctor", "--json").stdout)["heartbeat"], "not_seen")
