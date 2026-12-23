@@ -1,4 +1,4 @@
-"""Read-only diagnostics and validation for the ROC Robot SDK."""
+"""Report encoding, diagnostics and validation for the ROC Robot SDK."""
 
 import json
 import re
@@ -12,6 +12,28 @@ def read(path):
         return path.read_text(encoding="utf-8").strip()
     except (OSError, UnicodeError):
         return ""
+
+
+def encode_report(raw):
+    """Read NUL-delimited field/value pairs without putting secrets in argv."""
+    parts = raw.decode("utf-8").split("\0")
+    if parts.pop() or len(parts) % 2:
+        raise ValueError("Incomplete report")
+    report = {}
+    for field, value in zip(parts[::2], parts[1::2]):
+        name, _, kind = field.partition(":")
+        if not name or name in report:
+            raise ValueError("Invalid report field")
+        if kind == "int" and re.fullmatch(r"[0-9]+", value):
+            value = int(value)
+        elif kind == "bool" and value in ("true", "false"):
+            value = value == "true"
+        elif kind == "null" and not value:
+            value = None
+        elif kind:
+            raise ValueError("Invalid report value")
+        report[name] = value
+    return json.dumps(report, separators=(",", ":"))
 
 
 def response(text):
@@ -108,6 +130,13 @@ def check_adapter(directory):
 
 
 def main(argv):
+    if argv == ["encode-report"]:
+        try:
+            print(encode_report(sys.stdin.buffer.read()))
+            return 0
+        except ValueError:
+            print("Invalid SDK report fields.", file=sys.stderr)
+            return 1
     if argv == ["bind"]:
         found = bound_robot(sys.stdin.read())
         if found:

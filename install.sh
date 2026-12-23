@@ -18,7 +18,8 @@ usage() {
 ROC Robot SDK installer
 
 Usage:
-  bash install.sh <sdkBindingToken> [serverUrl]
+  bash install.sh <sdkBindingToken|-> [serverUrl]
+  Use - to read one token line from stdin with a local copy of install.sh.
 
 Example:
   bash install.sh abc123
@@ -291,7 +292,8 @@ install_dependencies_if_needed() {
 run_sdk_bind() {
   log "Binding adaptive device identity..."
   RUN_SERVICE_AS_ROOT=0
-  ROC_SDK_HOME="$SDK_HOME" ROC_ALLOW_SOFTWARE_IDENTITY="$SOFTWARE_IDENTITY_ENV" "$INSTALL_DIR/roc-robot-tpm-sdk.sh" bind "$SDK_BINDING_TOKEN" "$SERVER_URL"
+  printf '%s\n' "$SDK_BINDING_TOKEN" | ROC_SDK_HOME="$SDK_HOME" ROC_ALLOW_SOFTWARE_IDENTITY="$SOFTWARE_IDENTITY_ENV" \
+    "$INSTALL_DIR/roc-robot-tpm-sdk.sh" bind - "$SERVER_URL"
 }
 
 stop_existing_agent() {
@@ -525,6 +527,9 @@ case "${1:-}" in
   --version) printf '%s\n' "$SDK_VERSION"; exit 0 ;;
 esac
 SDK_BINDING_TOKEN="${1:-}"
+if [ "$SDK_BINDING_TOKEN" = "-" ]; then
+  IFS= read -r SDK_BINDING_TOKEN || { echo "Missing binding token on stdin." >&2; exit 1; }
+fi
 SERVER_URL="${2:-$DEFAULT_SERVER_URL}"
 
 if [ -z "$SDK_BINDING_TOKEN" ]; then
