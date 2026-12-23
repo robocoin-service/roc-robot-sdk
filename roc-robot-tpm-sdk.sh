@@ -12,12 +12,13 @@ OUTPUT_DIR="$SDK_HOME/output"
 log(){ printf '[ROC SDK] %s\n' "$1"; }
 has_cmd(){ command -v "$1" >/dev/null 2>&1; }
 need(){ has_cmd "$1" || { echo "missing command: $1" >&2; exit 1; }; }
-jv(){ printf '%s' "$1" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))'; }
+# One encoder per report. Bash strings cannot contain NUL, even for multiline PEMs.
+report_json(){ printf '%s\0' "$@" | python3 "$SDK_ROOT/sdk-checks.py" encode-report; }
 sha(){ printf '%s' "$1" | sha256sum | awk '{print $1}'; }
 pubfp(){ openssl pkey -pubin -in "$1" -outform DER | sha256sum | awk '{print $1}'; }
 trim(){ [ -r "$1" ] && tr -d '\r\n' < "$1" 2>/dev/null || true; }
 sutrim(){ if [ -r "$1" ]; then trim "$1"; elif has_cmd sudo; then sudo -n sh -c "tr -d '\\r\\n' < '$1'" 2>/dev/null || true; fi; }
-cpu(){ lscpu 2>/dev/null | awk -F: -v k="$1" '$1==k { sub(/^[ \t]+/, "", $2); print $2; exit }'; }
+cpu(){ awk -F: -v k="$1" '$1==k { sub(/^[ \t]+/, "", $2); print $2; exit }' <<< "$cpu_info"; }
 tpm_ok(){ for cmd in tpm2_getcap tpm2_createprimary tpm2_create tpm2_load tpm2_readpublic tpm2_sign tpm2_evictcontrol; do has_cmd "$cmd" || return 1; done; tpm2_getcap properties-fixed >/dev/null 2>&1; }
 rand(){ openssl rand -hex 16 2>/dev/null || date +%s%N; }
 base(){ need openssl; need python3; need curl; need sha256sum; need base64; need lscpu; }
@@ -51,12 +52,14 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 
 collect(){
+  local cpu_info
+  cpu_info="$(lscpu 2>/dev/null)"
   COMPUTER_NAME="$(hostname 2>/dev/null || echo unknown)"
   CPU_MODEL="$(cpu 'Model name')"; CPU_MODEL="${CPU_MODEL:-unknown}"
   CPU_MANUFACTURER="$(cpu 'Vendor ID')"; CPU_MANUFACTURER="${CPU_MANUFACTURER:-unknown}"
   CPU_CORES="$(cpu 'Core(s) per socket')"; CPU_CORES="${CPU_CORES:-0}"
   CPU_LOGICAL="$(cpu 'CPU(s)')"; CPU_LOGICAL="${CPU_LOGICAL:-0}"
-  CPU_MAX_MHZ="$(lscpu 2>/dev/null | awk -F: '$1=="CPU max MHz" { sub(/^[ \t]+/, "", $2); split($2,a,"."); print a[1]; exit }')"; CPU_MAX_MHZ="${CPU_MAX_MHZ:-0}"
+  CPU_MAX_MHZ="$(cpu 'CPU max MHz')"; CPU_MAX_MHZ="${CPU_MAX_MHZ%%.*}"; CPU_MAX_MHZ="${CPU_MAX_MHZ:-0}"
   COLLECTED_AT="$(date '+%Y-%m-%d %H:%M:%S')"
   DEVICE_MODEL="$(trim /proc/device-tree/model)"
   MACHINE_ID="$(trim /etc/machine-id)"
@@ -92,7 +95,10 @@ collect(){
   else
     PLATFORM_IDENTITY_TYPE="TPM_REQUIRED"
   fi
-  [ "${ROC_ALLOW_SOFTWARE_IDENTITY:-0}" = "1" ] && SOFTWARE_IDENTITY_ALLOWED=true && PLATFORM_IDENTITY_TYPE="SOFTWARE_RSA_OVERRIDE"
+  if [ "${ROC_ALLOW_SOFTWARE_IDENTITY:-0}" = "1" ]; then
+    SOFTWARE_IDENTITY_ALLOWED=true
+    PLATFORM_IDENTITY_TYPE="SOFTWARE_RSA_OVERRIDE"
+  fi
 }
 
 prepare(){
@@ -166,9 +172,28 @@ heartbeat(){
   payload="event=HEARTBEAT;robotId=$ROBOT_ID;publicKeyFingerprint=$PUBLIC_KEY_FINGERPRINT;machineFingerprint=$MACHINE_FINGERPRINT;sdkVersion=$SDK_VERSION;go2BridgeUrl=$go2_bridge_url;nonce=$nonce;heartbeatAt=$at"
   printf '%s' "$payload" > "$SCRATCH_DIR/payload.txt" || return 1
   sig="$(sign)" || return 1
-  cat > "$OUTPUT_DIR/heartbeat-report.json" <<JSON
-{"robotId":$ROBOT_ID,"sdkVersion":$(jv "$SDK_VERSION"),"deviceType":"LINUX_GO2_ADAPTIVE_ROBOT","computerName":$(jv "$COMPUTER_NAME"),"cpuModel":$(jv "$CPU_MODEL"),"machineFingerprint":$(jv "$MACHINE_FINGERPRINT"),"publicKeyFingerprint":$(jv "$PUBLIC_KEY_FINGERPRINT"),"platformIdentityType":$(jv "$PLATFORM_IDENTITY_TYPE"),"platformIdentityFingerprint":$(jv "$PLATFORM_IDENTITY_FINGERPRINT"),"go2NetworkInterface":$(jv "$GO2_NETWORK_INTERFACE"),"go2BridgeUrl":$(jv "$go2_bridge_url"),"go2SdkDetected":$GO2_SDK_DETECTED,"go2StateReadable":$GO2_STATE_READABLE,"heartbeatAt":$(jv "$at"),"heartbeatIntervalSeconds":$interval,"nonce":$(jv "$nonce"),"signatureAlgorithm":"RSASSA-SHA256","signaturePrivateKey":$(jv "$SIGNATURE_PRIVATE_KEY_LABEL"),"signaturePayload":$(jv "$payload"),"signature":$(jv "$sig")}
-JSON
+  report_json \
+    robotId:int "$ROBOT_ID" \
+    sdkVersion "$SDK_VERSION" \
+    deviceType "LINUX_GO2_ADAPTIVE_ROBOT" \
+    computerName "$COMPUTER_NAME" \
+    cpuModel "$CPU_MODEL" \
+    machineFingerprint "$MACHINE_FINGERPRINT" \
+    publicKeyFingerprint "$PUBLIC_KEY_FINGERPRINT" \
+    platformIdentityType "$PLATFORM_IDENTITY_TYPE" \
+    platformIdentityFingerprint "$PLATFORM_IDENTITY_FINGERPRINT" \
+    go2NetworkInterface "$GO2_NETWORK_INTERFACE" \
+    go2BridgeUrl "$go2_bridge_url" \
+    go2SdkDetected:bool "$GO2_SDK_DETECTED" \
+    go2StateReadable:bool "$GO2_STATE_READABLE" \
+    heartbeatAt "$at" \
+    heartbeatIntervalSeconds:int "$interval" \
+    nonce "$nonce" \
+    signatureAlgorithm "RSASSA-SHA256" \
+    signaturePrivateKey "$SIGNATURE_PRIVATE_KEY_LABEL" \
+    signaturePayload "$payload" \
+    signature "$sig" \
+    > "$OUTPUT_DIR/heartbeat-report.json" || return 1
   resp="$(post "$OUTPUT_DIR/heartbeat-report.json" "${SERVER_URL%/}/user/sdkAgent/heartbeat")"; printf '%s\n' "$resp" > "$OUTPUT_DIR/heartbeat-server-response.json"
   if python3 "$SDK_ROOT/sdk-checks.py" heartbeat "$OUTPUT_DIR/heartbeat-server-response.json" "$ROBOT_ID"; then
     log "Heartbeat verified at $at"
@@ -181,9 +206,30 @@ stage_report(){
   payload="$CHALLENGE_PAYLOAD"
   printf '%s' "$payload" > "$SCRATCH_DIR/payload.txt" || return 1
   sig="$(sign)" || return 1
-  cat > "$OUTPUT_DIR/stage-report.json" <<JSON
-{"verificationId":$VERIFICATION_ID,"orderId":$ORDER_ID,"taskId":$TASK_ID,"robotId":$ROBOT_ID,"stage":$(jv "$STAGE"),"nonce":$(jv "$NONCE"),"sdkVersion":$(jv "$SDK_VERSION"),"deviceType":"LINUX_GO2_ADAPTIVE_ROBOT","publicKeyFingerprint":$(jv "$PUBLIC_KEY_FINGERPRINT"),"signatureAlgorithm":"RSASSA-SHA256","signaturePrivateKey":$(jv "$SIGNATURE_PRIVATE_KEY_LABEL"),"signaturePayload":$(jv "$payload"),"signature":$(jv "$sig"),"computerName":$(jv "$COMPUTER_NAME"),"cpuModel":$(jv "$CPU_MODEL"),"machineFingerprint":$(jv "$MACHINE_FINGERPRINT"),"platformIdentityType":$(jv "$PLATFORM_IDENTITY_TYPE"),"platformIdentityFingerprint":$(jv "$PLATFORM_IDENTITY_FINGERPRINT"),"go2NetworkInterface":$(jv "$GO2_NETWORK_INTERFACE"),"go2SdkDetected":$GO2_SDK_DETECTED,"go2StateReadable":$GO2_STATE_READABLE,"collectedAt":$(jv "$COLLECTED_AT")}
-JSON
+  report_json \
+    verificationId:int "$VERIFICATION_ID" \
+    orderId:int "$ORDER_ID" \
+    taskId:int "$TASK_ID" \
+    robotId:int "$ROBOT_ID" \
+    stage "$STAGE" \
+    nonce "$NONCE" \
+    sdkVersion "$SDK_VERSION" \
+    deviceType "LINUX_GO2_ADAPTIVE_ROBOT" \
+    publicKeyFingerprint "$PUBLIC_KEY_FINGERPRINT" \
+    signatureAlgorithm "RSASSA-SHA256" \
+    signaturePrivateKey "$SIGNATURE_PRIVATE_KEY_LABEL" \
+    signaturePayload "$payload" \
+    signature "$sig" \
+    computerName "$COMPUTER_NAME" \
+    cpuModel "$CPU_MODEL" \
+    machineFingerprint "$MACHINE_FINGERPRINT" \
+    platformIdentityType "$PLATFORM_IDENTITY_TYPE" \
+    platformIdentityFingerprint "$PLATFORM_IDENTITY_FINGERPRINT" \
+    go2NetworkInterface "$GO2_NETWORK_INTERFACE" \
+    go2SdkDetected:bool "$GO2_SDK_DETECTED" \
+    go2StateReadable:bool "$GO2_STATE_READABLE" \
+    collectedAt "$COLLECTED_AT" \
+    > "$OUTPUT_DIR/stage-report.json" || return 1
 }
 
 load_challenge(){
@@ -209,7 +255,13 @@ submit_stage(){
 }
 
 case "$MODE" in
-  bind|install) [ -n "$SDK_BINDING_TOKEN" ] || { echo "DeRAS binding token is required." >&2; exit 1; } ;;
+  bind|install)
+    [ -n "$SDK_BINDING_TOKEN" ] || { echo "DeRAS binding token is required." >&2; exit 1; }
+    if [[ -n "${ROC_EXPECTED_ROBOT_ID:-}" && ! "$ROC_EXPECTED_ROBOT_ID" =~ ^[1-9][0-9]*$ ]]; then
+      echo "Invalid expected robot ID." >&2
+      exit 1
+    fi
+    ;;
   service|agent|stage) [[ "$ROBOT_ID" =~ ^[1-9][0-9]*$ ]] || { echo "A valid robot ID is required." >&2; exit 1; } ;;
 esac
 prepare
@@ -240,11 +292,51 @@ fi
 [ "$MODE" = "bind" ] || [ "$MODE" = "install" ] || exit 0
 [ -n "$SDK_BINDING_TOKEN" ] || { echo "sdkBindingToken is required" >&2; exit 1; }
 nonce="$(date +%s%N)-$(rand)"
-payload="robotId=;ownerUserId=;sdkBindingToken=$SDK_BINDING_TOKEN;computerName=$COMPUTER_NAME;cpuModel=$CPU_MODEL;cpuManufacturer=$CPU_MANUFACTURER;cpuCores=$CPU_CORES;cpuLogicalProcessors=$CPU_LOGICAL;machineFingerprint=$MACHINE_FINGERPRINT;tpmManufacturer=$TPM_INFO;tpmPersistentHandle=$TPM_HANDLE_LABEL;publicKeyFingerprint=$PUBLIC_KEY_FINGERPRINT;ekPublicKeyFingerprint=$EK_PUBLIC_KEY_FINGERPRINT;platformIdentityType=$PLATFORM_IDENTITY_TYPE;platformIdentityFingerprint=$PLATFORM_IDENTITY_FINGERPRINT;go2NetworkInterface=$GO2_NETWORK_INTERFACE;challengeNonce=$nonce;collectedAt=$COLLECTED_AT"
+# DeRAS checks this signed ID against the token owner before consuming the token.
+payload="robotId=${ROC_EXPECTED_ROBOT_ID:-};ownerUserId=;sdkBindingToken=$SDK_BINDING_TOKEN;computerName=$COMPUTER_NAME;cpuModel=$CPU_MODEL;cpuManufacturer=$CPU_MANUFACTURER;cpuCores=$CPU_CORES;cpuLogicalProcessors=$CPU_LOGICAL;machineFingerprint=$MACHINE_FINGERPRINT;tpmManufacturer=$TPM_INFO;tpmPersistentHandle=$TPM_HANDLE_LABEL;publicKeyFingerprint=$PUBLIC_KEY_FINGERPRINT;ekPublicKeyFingerprint=$EK_PUBLIC_KEY_FINGERPRINT;platformIdentityType=$PLATFORM_IDENTITY_TYPE;platformIdentityFingerprint=$PLATFORM_IDENTITY_FINGERPRINT;go2NetworkInterface=$GO2_NETWORK_INTERFACE;challengeNonce=$nonce;collectedAt=$COLLECTED_AT"
 printf '%s' "$payload" > "$SCRATCH_DIR/payload.txt"; sig="$(sign)"
-cat > "$SCRATCH_DIR/device-report.json" <<JSON
-{"robotId":null,"ownerUserId":null,"sdkBindingToken":$(jv "$SDK_BINDING_TOKEN"),"sdkVersion":$(jv "$SDK_VERSION"),"deviceType":"LINUX_GO2_ADAPTIVE_ROBOT","computerName":$(jv "$COMPUTER_NAME"),"cpuModel":$(jv "$CPU_MODEL"),"cpuManufacturer":$(jv "$CPU_MANUFACTURER"),"cpuProcessorId":$(jv "$CPU_MANUFACTURER-$CPU_MODEL"),"cpuCores":$CPU_CORES,"cpuLogicalProcessors":$CPU_LOGICAL,"cpuMaxClockMhz":$CPU_MAX_MHZ,"machineFingerprint":$(jv "$MACHINE_FINGERPRINT"),"platformIdentityType":$(jv "$PLATFORM_IDENTITY_TYPE"),"platformIdentityFingerprint":$(jv "$PLATFORM_IDENTITY_FINGERPRINT"),"deviceModel":$(jv "$DEVICE_MODEL"),"machineId":$(jv "$MACHINE_ID"),"orinEcid":$(jv "$ORIN_ECID"),"orinPublicKey":$(jv "$ORIN_PUBLIC_KEY"),"orinPublicKeyFingerprint":$(jv "$ORIN_PUBLIC_KEY_FINGERPRINT"),"orinBootSecurityInfo":$(jv "$ORIN_BOOT_SECURITY_INFO"),"orinCustomerOptinFuse":$(jv "$ORIN_CUSTOMER_OPTIN_FUSE"),"go2NetworkInterface":$(jv "$GO2_NETWORK_INTERFACE"),"unitreeSdk2Path":$(jv "$UNITREE_SDK2_PATH"),"unitreePythonSdkPath":$(jv "$UNITREE_PYTHON_SDK_PATH"),"go2SdkDetected":$GO2_SDK_DETECTED,"go2StateReadable":$GO2_STATE_READABLE,"go2StateSample":$(jv "$GO2_STATE_SAMPLE"),"tpmManufacturer":$(jv "$TPM_INFO"),"tpmPersistentHandle":$(jv "$TPM_HANDLE_LABEL"),"publicKeyPem":$(jv "$PUBLIC_KEY_PEM"),"publicKeyFingerprint":$(jv "$PUBLIC_KEY_FINGERPRINT"),"ekPublicKeyPem":$(jv "$EK_PUBLIC_KEY_PEM"),"ekPublicKeyFingerprint":$(jv "$EK_PUBLIC_KEY_FINGERPRINT"),"challengeNonce":$(jv "$nonce"),"signatureAlgorithm":"RSASSA-SHA256","signaturePrivateKey":$(jv "$SIGNATURE_PRIVATE_KEY_LABEL"),"signaturePayload":$(jv "$payload"),"signature":$(jv "$sig"),"collectedAt":$(jv "$COLLECTED_AT")}
-JSON
+report_json \
+  robotId:null "" \
+  ownerUserId:null "" \
+  sdkBindingToken "$SDK_BINDING_TOKEN" \
+  sdkVersion "$SDK_VERSION" \
+  deviceType "LINUX_GO2_ADAPTIVE_ROBOT" \
+  computerName "$COMPUTER_NAME" \
+  cpuModel "$CPU_MODEL" \
+  cpuManufacturer "$CPU_MANUFACTURER" \
+  cpuProcessorId "$CPU_MANUFACTURER-$CPU_MODEL" \
+  cpuCores:int "$CPU_CORES" \
+  cpuLogicalProcessors:int "$CPU_LOGICAL" \
+  cpuMaxClockMhz:int "$CPU_MAX_MHZ" \
+  machineFingerprint "$MACHINE_FINGERPRINT" \
+  platformIdentityType "$PLATFORM_IDENTITY_TYPE" \
+  platformIdentityFingerprint "$PLATFORM_IDENTITY_FINGERPRINT" \
+  deviceModel "$DEVICE_MODEL" \
+  machineId "$MACHINE_ID" \
+  orinEcid "$ORIN_ECID" \
+  orinPublicKey "$ORIN_PUBLIC_KEY" \
+  orinPublicKeyFingerprint "$ORIN_PUBLIC_KEY_FINGERPRINT" \
+  orinBootSecurityInfo "$ORIN_BOOT_SECURITY_INFO" \
+  orinCustomerOptinFuse "$ORIN_CUSTOMER_OPTIN_FUSE" \
+  go2NetworkInterface "$GO2_NETWORK_INTERFACE" \
+  unitreeSdk2Path "$UNITREE_SDK2_PATH" \
+  unitreePythonSdkPath "$UNITREE_PYTHON_SDK_PATH" \
+  go2SdkDetected:bool "$GO2_SDK_DETECTED" \
+  go2StateReadable:bool "$GO2_STATE_READABLE" \
+  go2StateSample "$GO2_STATE_SAMPLE" \
+  tpmManufacturer "$TPM_INFO" \
+  tpmPersistentHandle "$TPM_HANDLE_LABEL" \
+  publicKeyPem "$PUBLIC_KEY_PEM" \
+  publicKeyFingerprint "$PUBLIC_KEY_FINGERPRINT" \
+  ekPublicKeyPem "$EK_PUBLIC_KEY_PEM" \
+  ekPublicKeyFingerprint "$EK_PUBLIC_KEY_FINGERPRINT" \
+  challengeNonce "$nonce" \
+  signatureAlgorithm "RSASSA-SHA256" \
+  signaturePrivateKey "$SIGNATURE_PRIVATE_KEY_LABEL" \
+  signaturePayload "$payload" \
+  signature "$sig" \
+  collectedAt "$COLLECTED_AT" \
+  > "$SCRATCH_DIR/device-report.json" || exit 1
 log "Identity mode: $IDENTITY_MODE"; log "Public key fingerprint: $PUBLIC_KEY_FINGERPRINT"; log "Platform identity: $PLATFORM_IDENTITY_TYPE / $PLATFORM_IDENTITY_FINGERPRINT"
 resp="$(post "$SCRATCH_DIR/device-report.json" "${SERVER_URL%/}/user/robotSdkReport")"
 if ! robot="$(printf '%s' "$resp" | python3 "$SDK_ROOT/sdk-checks.py" bind)"; then

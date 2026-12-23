@@ -333,11 +333,11 @@ else:
             return self._linear_motion_pending or (process is not None and process.poll() is None)
 
     def _queue_linear_motion(self, action, distance, seconds):
-        self._cancel_requested.clear()
         with self._motion_process_lock:
             process = self._active_motion_process
             if self._linear_motion_pending or (process is not None and process.poll() is None):
                 return False
+            self._cancel_requested.clear()
             self._linear_motion_pending = True
         try:
             threading.Thread(
@@ -510,7 +510,9 @@ else:
                         'data': {'action': normalized, 'meters': distance},
                     }
                 if normalized == 'patrol_inspection':
-                    threading.Thread(target=self._run_patrol_inspection, args=(meters or 10.0, seconds or 9.0), daemon=True).start()
+                    # Use the cancellable mock timer, never the hardware patrol helper.
+                    if not self._queue_linear_motion(normalized, 0.0, 2.0):
+                        return {'code': 409, 'message': 'A Go2 motion action is already running'}
                     return {'code': 200, 'message': 'Mock patrol inspection started', 'data': {'action': normalized}}
                 time.sleep(float(seconds or 2.0))
                 self.state = 'ACTION_DONE'
